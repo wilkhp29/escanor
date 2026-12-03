@@ -34,9 +34,10 @@ example.com
 api.example.com
 prod-*.example.com
 *.staging.example.com
+!community.example.com
 ```
 
-As entradas precisam pertencer ao domínio informado com `-u`. O arquivo de escopo é ignorado pelo Git. Para usar outro arquivo:
+Prefixe uma entrada com `!` para excluí-la do escopo, inclusive durante o crawling e o DAST. As entradas precisam pertencer ao domínio informado com `-u`. O arquivo de escopo é ignorado pelo Git. Para usar outro arquivo:
 
 ```bash
 escanor -u example.com --scope-file /caminho/para/escopo.txt

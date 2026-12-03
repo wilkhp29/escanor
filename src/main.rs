@@ -84,6 +84,8 @@ fn run(program: &str, args: &[String], dry_run: bool) -> Result<(), String> {
 struct Scope {
     exact: BTreeSet<String>,
     wildcards: BTreeSet<String>,
+    excluded_exact: BTreeSet<String>,
+    excluded_wildcards: BTreeSet<String>,
 }
 
 fn label_glob_matches(pattern: &str, value: &str) -> bool {
@@ -128,18 +130,29 @@ impl Scope {
             eprintln!("[i] Escopo novo em {} (somente o host raiz está incluído).", path.display());
         }
         let file = File::open(path).map_err(|e| format!("falha ao abrir escopo {}: {e}", path.display()))?;
-        let mut scope = Scope { exact: BTreeSet::new(), wildcards: BTreeSet::new() };
+        let mut scope = Scope {
+            exact: BTreeSet::new(),
+            wildcards: BTreeSet::new(),
+            excluded_exact: BTreeSet::new(),
+            excluded_wildcards: BTreeSet::new(),
+        };
         for (index, line) in BufReader::new(file).lines().enumerate() {
             let line = line.map_err(|e| e.to_string())?;
-            let host = line.split('#').next().unwrap_or_default().trim().trim_end_matches('.').to_ascii_lowercase();
-            if host.is_empty() { continue; }
+            let entry = line.split('#').next().unwrap_or_default().trim().trim_end_matches('.').to_ascii_lowercase();
+            if entry.is_empty() { continue; }
+            let excluded = entry.starts_with('!');
+            let host = entry.strip_prefix('!').unwrap_or(&entry);
             let has_wildcard = host.contains('*');
             let candidate = host.replace('*', "a");
             if !valid_domain(&candidate) || !(candidate == root || candidate.strip_suffix(root).is_some_and(|p| p.ends_with('.'))) {
                 return Err(format!("entrada inválida ou fora de -u em {}:{}: {host}", path.display(), index + 1));
             }
-            if has_wildcard { scope.wildcards.insert(host); }
-            else { scope.exact.insert(host); }
+            match (excluded, has_wildcard) {
+                (false, false) => { scope.exact.insert(host.to_string()); }
+                (false, true) => { scope.wildcards.insert(host.to_string()); }
+                (true, false) => { scope.excluded_exact.insert(host.to_string()); }
+                (true, true) => { scope.excluded_wildcards.insert(host.to_string()); }
+            }
         }
         if scope.exact.is_empty() && scope.wildcards.is_empty() {
             return Err(format!("o arquivo de escopo {} não contém hosts", path.display()));
@@ -149,7 +162,10 @@ impl Scope {
 
     fn allows_host(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.exact.contains(&host) || self.wildcards.iter().any(|pattern| host_glob_matches(pattern, &host))
+        let included = self.exact.contains(&host) || self.wildcards.iter().any(|pattern| host_glob_matches(pattern, &host));
+        let excluded = self.excluded_exact.contains(&host)
+            || self.excluded_wildcards.iter().any(|pattern| host_glob_matches(pattern, &host));
+        included && !excluded
     }
 
     fn regex(&self) -> String {
@@ -162,6 +178,18 @@ impl Scope {
             patterns.push(format!(r"https?://{}(:[0-9]+)?/", regex));
         }
         format!(r"^({})", patterns.join("|"))
+    }
+
+    fn exclusion_regex(&self) -> Option<String> {
+        let mut patterns = Vec::new();
+        for host in &self.excluded_exact {
+            patterns.push(format!(r"https?://{}(:[0-9]+)?/", regex_escape(host)));
+        }
+        for host in &self.excluded_wildcards {
+            let regex = regex_escape(host).replace('*', r"[A-Za-z0-9-]+");
+            patterns.push(format!(r"https?://{}(:[0-9]+)?/", regex));
+        }
+        (!patterns.is_empty()).then(|| format!(r"^({})", patterns.join("|")))
     }
 }
 
@@ -431,7 +459,8 @@ fn main() -> Result<(), String> {
     let subzy_args = vec!["run".into(), "--targets".into(), live_urls.display().to_string(), "--output".into(), takeover.display().to_string(), "--concurrency".into(), args.concurrency.to_string()];
     run(&args.subzy, &subzy_args, false)?;
     let scope_regex = scope.regex();
-    let katana_args = vec!["-list".into(), live_urls.display().to_string(), "-jsonl".into(), "-silent".into(), "-jc".into(), "-xhr".into(), "-kb-endpoints".into(), "-fs".into(), "fqdn".into(), "-cs".into(), scope_regex.clone(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), crawl_jsonl.display().to_string()];
+    let mut katana_args = vec!["-list".into(), live_urls.display().to_string(), "-jsonl".into(), "-silent".into(), "-jc".into(), "-xhr".into(), "-kb-endpoints".into(), "-fs".into(), "fqdn".into(), "-cs".into(), scope_regex.clone(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), crawl_jsonl.display().to_string()];
+    if let Some(excluded) = scope.exclusion_regex() { katana_args.extend(["-cos".into(), excluded]); }
     run("katana", &katana_args, false)?;
     let scanned = merge_crawl_urls(&crawl_jsonl, &live_urls, &scan_urls, &scope)?;
     eprintln!("[i] URLs no escopo encontradas: {scanned}");
@@ -443,6 +472,7 @@ fn main() -> Result<(), String> {
     let base_findings = args.output.join("nuclei-general.jsonl");
     File::create(&base_findings).map_err(|e| format!("falha ao preparar saída do Nuclei: {e}"))?;
     let mut general_args = vec!["-list".into(), scan_urls.display().to_string(), "-jsonl".into(), "-silent".into(), "-dast".into(), "-fuzz-aggression".into(), "low".into(), "-fuzz-scope".into(), scope_regex, "-exclude-tags".into(), "dos,intrusive".into(), "-c".into(), args.concurrency.to_string(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), base_findings.display().to_string()];
+    if let Some(excluded) = scope.exclusion_regex() { general_args.extend(["-fuzz-out-scope".into(), excluded]); }
     if let Some(tags) = args.nuclei_tags.as_ref() { general_args.extend(["-tags".into(), tags.clone()]); }
     run(&args.nuclei, &general_args, false)?;
 
