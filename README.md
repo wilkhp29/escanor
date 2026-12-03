@@ -49,7 +49,7 @@ escanor -u example.com --scope-file /caminho/para/escopo.txt
 3. `httpx-toolkit` identifica serviços HTTP ativos, respeitando a taxa configurada.
 4. `subzy` verifica possíveis subdomain takeovers nos hosts filtrados.
 5. `katana` coleta URLs e endpoints encontrados durante o crawling, dentro do escopo.
-6. `nuclei` atualiza os templates, faz scan automático por tecnologia e DAST com agressividade baixa. Testes de DoS e intrusivos são excluídos.
+6. `nuclei` atualiza os templates, executa uma varredura geral com DAST de baixa agressividade e aplica tags de templates compatíveis com as tecnologias detectadas por host. Testes de DoS e intrusivos são excluídos.
 
 O Nuclei usa limite padrão de 5 requisições por segundo. Para pular a atualização dos templates numa execução:
 

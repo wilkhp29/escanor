@@ -1,7 +1,7 @@
 use clap::Parser;
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -247,6 +247,109 @@ fn merge_crawl_urls(crawl_jsonl: &Path, live_urls: &Path, merged: &Path, scope: 
     Ok(urls.len())
 }
 
+fn canonical_tag(value: &str) -> String {
+    value.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn available_nuclei_tags(program: &str) -> Result<BTreeSet<String>, String> {
+    let output = Command::new(program).arg("-tgl").output()
+        .map_err(|e| format!("não foi possível listar tags do Nuclei: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("não foi possível listar tags do Nuclei: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let tags = text.lines().filter_map(|line| {
+        let (tag, count) = line.trim().rsplit_once(" (")?;
+        count.strip_suffix(')')?.parse::<usize>().ok()?;
+        Some(tag.trim().to_ascii_lowercase())
+    }).collect();
+    Ok(tags)
+}
+
+fn host_from_url(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    Some(authority.rsplit('@').next()?.split(':').next()?.trim_end_matches('.').to_ascii_lowercase())
+}
+
+fn tags_for_technologies(technologies: &[Value], available: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for technology in technologies.iter().filter_map(Value::as_str) {
+        let compact = canonical_tag(technology);
+        if !compact.is_empty() { names.insert(compact); }
+        for word in technology.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let word = canonical_tag(word);
+            if word.len() >= 3 { names.insert(word); }
+        }
+    }
+    available.iter().filter(|tag| {
+        let canonical = canonical_tag(tag);
+        names.contains(&canonical)
+    }).cloned().collect()
+}
+
+fn write_technology_target_groups(
+    httpx_jsonl: &Path,
+    scan_urls: &Path,
+    output_dir: &Path,
+    scope: &Scope,
+    available_tags: &BTreeSet<String>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut host_tags: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let file = File::open(httpx_jsonl).map_err(|e| e.to_string())?;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(host) = value.get("host").and_then(Value::as_str)
+            .or_else(|| value.get("input").and_then(Value::as_str)) else { continue };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if !scope.allows_host(&host) { continue; }
+        let Some(technologies) = value.get("tech").and_then(Value::as_array) else { continue };
+        let tags = tags_for_technologies(technologies, available_tags);
+        if !tags.is_empty() { host_tags.entry(host).or_default().extend(tags); }
+    }
+
+    let mut grouped_urls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let file = File::open(scan_urls).map_err(|e| e.to_string())?;
+    for line in BufReader::new(file).lines() {
+        let url = line.map_err(|e| e.to_string())?;
+        let Some(host) = host_from_url(&url) else { continue };
+        if !scope.allows_host(&host) { continue; }
+        if let Some(tags) = host_tags.get(&host) {
+            let tag_list = tags.iter().cloned().collect::<Vec<_>>().join(",");
+            grouped_urls.entry(tag_list).or_default().insert(url);
+        }
+    }
+
+    let mut groups = Vec::new();
+    for (index, (tags, urls)) in grouped_urls.into_iter().enumerate() {
+        let path = output_dir.join(format!("nuclei-tech-targets-{}.txt", index + 1));
+        let mut output = File::create(&path).map_err(|e| e.to_string())?;
+        for url in urls { writeln!(output, "{url}").map_err(|e| e.to_string())?; }
+        groups.push((tags, path));
+    }
+    Ok(groups)
+}
+
+fn merge_nuclei_outputs(inputs: &[PathBuf], output_path: &Path) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let mut output = File::create(output_path).map_err(|e| e.to_string())?;
+    for input in inputs {
+        if !input.exists() { continue; }
+        let file = File::open(input).map_err(|e| e.to_string())?;
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            let value = serde_json::from_str::<Value>(&line)
+                .map_err(|e| format!("JSON inválido em {}: {e}", input.display()))?;
+            if seen.insert(finding_key(&value, &line)) {
+                writeln!(output, "{line}").map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn finding_key(value: &Value, fallback: &str) -> String {
     let template = value.get("template-id").and_then(Value::as_str).unwrap_or_default();
     let matched = value.get("matched-at").and_then(Value::as_str)
@@ -262,25 +365,22 @@ fn update_finding_history(current: &Path, history: &Path, new_findings: &Path) -
         let file = File::open(history).map_err(|e| e.to_string())?;
         for line in BufReader::new(file).lines() {
             let line = line.map_err(|e| e.to_string())?;
-            if let Ok(value) = serde_json::from_str::<Value>(&line) { known.insert(finding_key(&value, &line)); }
+            let value = serde_json::from_str::<Value>(&line).map_err(|e| format!("JSON inválido em {}: {e}", history.display()))?;
+            known.insert(finding_key(&value, &line));
         }
     }
     let mut history_file = fs::OpenOptions::new().create(true).append(true).open(history).map_err(|e| e.to_string())?;
     let current_file = File::open(current).map_err(|e| format!("falha ao abrir achados atuais: {e}"))?;
     let mut new_file = File::create(new_findings).map_err(|e| e.to_string())?;
     let mut newly_found = 0;
-    let mut appended = BTreeSet::new();
     for line in BufReader::new(current_file).lines() {
         let line = line.map_err(|e| e.to_string())?;
-        let parsed = serde_json::from_str::<Value>(&line).ok();
-        let key = parsed.as_ref().map(|v| finding_key(v, &line)).unwrap_or_else(|| line.trim().to_string());
-        if !key.is_empty() && !known.contains(&key) {
+        let value = serde_json::from_str::<Value>(&line).map_err(|e| format!("JSON inválido em {}: {e}", current.display()))?;
+        let key = finding_key(&value, &line);
+        if !key.is_empty() && known.insert(key) {
             writeln!(new_file, "{line}").map_err(|e| e.to_string())?;
             newly_found += 1;
-        }
-        if !key.is_empty() && appended.insert(key.clone()) {
             writeln!(history_file, "{line}").map_err(|e| e.to_string())?;
-            known.insert(key);
         }
     }
     Ok(newly_found)
@@ -322,7 +422,7 @@ fn main() -> Result<(), String> {
     let sub_count = filter_subdomains(&subs, &scoped_subs, &scope, &domain)?;
     if sub_count == 0 { eprintln!("Nenhum subdomínio encontrado; encerrando."); return Ok(()); }
     eprintln!("[i] Hosts autorizados: {sub_count}");
-    let httpx_args = vec!["-l".into(), scoped_subs.display().to_string(), "-json".into(), "-silent".into(), "-threads".into(), args.concurrency.to_string(), "-rate-limit".into(), args.rate_limit.to_string(), "-o".into(), live_jsonl.display().to_string()];
+    let httpx_args = vec!["-l".into(), scoped_subs.display().to_string(), "-json".into(), "-silent".into(), "-tech-detect".into(), "-threads".into(), args.concurrency.to_string(), "-rate-limit".into(), args.rate_limit.to_string(), "-o".into(), live_jsonl.display().to_string()];
     run(&args.httpx, &httpx_args, false)?;
     let live_count = extract_urls(&live_jsonl, &live_urls, &scope)?;
     eprintln!("[i] Hosts autorizados: {sub_count} | HTTP ativos: {live_count}");
@@ -340,19 +440,25 @@ fn main() -> Result<(), String> {
         let update_args = vec!["-update-templates".into()];
         run(&args.nuclei, &update_args, false)?;
     }
-    File::create(&findings).map_err(|e| format!("falha ao preparar saída do Nuclei: {e}"))?;
-    let fuzz_scope = scope_regex;
-    let mut nuclei_args = vec!["-list".into(), scan_urls.display().to_string(), "-jsonl".into(), "-silent".into(), "-automatic-scan".into(), "-dast".into(), "-fuzz-aggression".into(), "low".into(), "-fuzz-scope".into(), fuzz_scope, "-exclude-tags".into(), "dos,intrusive".into(), "-c".into(), args.concurrency.to_string(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), findings.display().to_string()];
-    if let Some(tags) = args.nuclei_tags { nuclei_args.extend(["-tags".into(), tags]); }
-    match run(&args.nuclei, &nuclei_args, false) {
-        Err(error) if error.contains("could not find any templates with tech tag") => {
-            eprintln!("[!] Sem templates de tecnologia compatíveis; usando os templates padrão do Nuclei.");
-            nuclei_args.retain(|arg| arg != "-automatic-scan");
-            run(&args.nuclei, &nuclei_args, false)?;
-        }
-        Err(error) => return Err(error),
-        Ok(()) => {}
+    let base_findings = args.output.join("nuclei-general.jsonl");
+    File::create(&base_findings).map_err(|e| format!("falha ao preparar saída do Nuclei: {e}"))?;
+    let mut general_args = vec!["-list".into(), scan_urls.display().to_string(), "-jsonl".into(), "-silent".into(), "-dast".into(), "-fuzz-aggression".into(), "low".into(), "-fuzz-scope".into(), scope_regex, "-exclude-tags".into(), "dos,intrusive".into(), "-c".into(), args.concurrency.to_string(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), base_findings.display().to_string()];
+    if let Some(tags) = args.nuclei_tags.as_ref() { general_args.extend(["-tags".into(), tags.clone()]); }
+    run(&args.nuclei, &general_args, false)?;
+
+    let available_tags = available_nuclei_tags(&args.nuclei)?;
+    let groups = write_technology_target_groups(&live_jsonl, &scan_urls, &args.output, &scope, &available_tags)?;
+    let mut nuclei_outputs = vec![base_findings];
+    for (index, (tags, targets)) in groups.iter().enumerate() {
+        let host_findings = args.output.join(format!("nuclei-tech-{}.jsonl", index + 1));
+        File::create(&host_findings).map_err(|e| e.to_string())?;
+        let tech_args = vec!["-list".into(), targets.display().to_string(), "-jsonl".into(), "-silent".into(), "-tags".into(), tags.clone(), "-exclude-tags".into(), "dos,intrusive".into(), "-c".into(), args.concurrency.to_string(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), host_findings.display().to_string()];
+        eprintln!("[i] Nuclei por tecnologia {}/{} | tags: {}", index + 1, groups.len(), tags);
+        run(&args.nuclei, &tech_args, false)?;
+        nuclei_outputs.push(host_findings);
     }
+    eprintln!("[i] Grupos de tecnologia detectados: {}", groups.len());
+    merge_nuclei_outputs(&nuclei_outputs, &findings)?;
     let newly_found = update_finding_history(&findings, &finding_history, &new_findings)?;
     eprintln!("[✓] Concluído | achados novos: {newly_found} | relatório: {}", findings.display());
     Ok(())
