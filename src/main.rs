@@ -61,17 +61,21 @@ fn valid_domain(s: &str) -> bool {
 }
 
 fn run(program: &str, args: &[String], dry_run: bool) -> Result<(), String> {
-    eprintln!("$ {} {}", program, args.join(" "));
     if dry_run {
+        eprintln!("$ {} {}", program, args.join(" "));
         return Ok(());
     }
-    let status = Command::new(program)
+    eprintln!("[>] {program}");
+    let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .status()
+        .output()
         .map_err(|e| format!("não foi possível executar {program}: {e}"))?;
-    if !status.success() {
-        return Err(format!("{program} terminou com código {}", status));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        return Err(format!("{program} terminou com código {}: {detail}", output.status));
     }
     Ok(())
 }
@@ -121,7 +125,7 @@ impl Scope {
             }
             fs::write(path, format!("# Hosts explicitamente autorizados para este programa\n{root}\n"))
                 .map_err(|e| format!("falha ao criar arquivo de escopo: {e}"))?;
-            eprintln!("Arquivo de escopo criado em {} (somente o host raiz está autorizado).", path.display());
+            eprintln!("[i] Escopo novo em {} (somente o host raiz está incluído).", path.display());
         }
         let file = File::open(path).map_err(|e| format!("falha ao abrir escopo {}: {e}", path.display()))?;
         let mut scope = Scope { exact: BTreeSet::new(), wildcards: BTreeSet::new() };
@@ -171,7 +175,7 @@ fn filter_subdomains(input: &Path, output: &Path, scope: &Scope, root: &str) -> 
     hosts.extend(scope.exact.iter().cloned());
     if scope.allows_host(root) { hosts.insert(root.to_string()); }
     for line in BufReader::new(file).lines() {
-        let host = line.map_err(|e| e.to_string())?.trim().trim_end_matches('.').to_ascii_lowercase();
+        let host = line.map_err(|e| e.to_string())?.trim().replace(r"\.", ".").trim_end_matches('.').to_ascii_lowercase();
         if scope.allows_host(&host) { hosts.insert(host); }
     }
     let mut out = File::create(output).map_err(|e| format!("falha ao criar lista dentro do escopo: {e}"))?;
@@ -300,7 +304,7 @@ fn main() -> Result<(), String> {
     fs::create_dir_all(&args.output).map_err(|e| format!("falha ao criar diretório: {e}"))?;
     let scope_path = args.scope_file.clone().unwrap_or_else(|| args.output.join(format!("{domain}.scope.txt")));
     let scope = Scope::load(&scope_path, &domain)?;
-    eprintln!("Escopo carregado de {}", scope_path.display());
+    eprintln!("[i] Escopo: {}", scope_path.display());
 
     let subs = args.output.join("subdomains.txt");
     let scoped_subs = args.output.join("scoped-subdomains.txt");
@@ -317,11 +321,11 @@ fn main() -> Result<(), String> {
 
     let sub_count = filter_subdomains(&subs, &scoped_subs, &scope, &domain)?;
     if sub_count == 0 { eprintln!("Nenhum subdomínio encontrado; encerrando."); return Ok(()); }
-    eprintln!("Hosts autorizados para testar: {sub_count}");
+    eprintln!("[i] Hosts autorizados: {sub_count}");
     let httpx_args = vec!["-l".into(), scoped_subs.display().to_string(), "-json".into(), "-silent".into(), "-threads".into(), args.concurrency.to_string(), "-rate-limit".into(), args.rate_limit.to_string(), "-o".into(), live_jsonl.display().to_string()];
     run(&args.httpx, &httpx_args, false)?;
     let live_count = extract_urls(&live_jsonl, &live_urls, &scope)?;
-    eprintln!("Subdomínios: {sub_count}; serviços HTTP ativos: {live_count}");
+    eprintln!("[i] Hosts autorizados: {sub_count} | HTTP ativos: {live_count}");
     if live_count == 0 { eprintln!("Nenhum serviço HTTP ativo; encerrando."); return Ok(()); }
 
     let subzy_args = vec!["run".into(), "--targets".into(), live_urls.display().to_string(), "--output".into(), takeover.display().to_string(), "--concurrency".into(), args.concurrency.to_string()];
@@ -330,7 +334,7 @@ fn main() -> Result<(), String> {
     let katana_args = vec!["-list".into(), live_urls.display().to_string(), "-jsonl".into(), "-silent".into(), "-jc".into(), "-xhr".into(), "-kb-endpoints".into(), "-fs".into(), "fqdn".into(), "-cs".into(), scope_regex.clone(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), crawl_jsonl.display().to_string()];
     run("katana", &katana_args, false)?;
     let scanned = merge_crawl_urls(&crawl_jsonl, &live_urls, &scan_urls, &scope)?;
-    eprintln!("URLs em escopo para análise: {scanned}");
+    eprintln!("[i] URLs no escopo encontradas: {scanned}");
 
     if !args.skip_template_update {
         let update_args = vec!["-update-templates".into()];
@@ -340,8 +344,16 @@ fn main() -> Result<(), String> {
     let fuzz_scope = scope_regex;
     let mut nuclei_args = vec!["-list".into(), scan_urls.display().to_string(), "-jsonl".into(), "-silent".into(), "-automatic-scan".into(), "-dast".into(), "-fuzz-aggression".into(), "low".into(), "-fuzz-scope".into(), fuzz_scope, "-exclude-tags".into(), "dos,intrusive".into(), "-c".into(), args.concurrency.to_string(), "-rl".into(), args.rate_limit.to_string(), "-o".into(), findings.display().to_string()];
     if let Some(tags) = args.nuclei_tags { nuclei_args.extend(["-tags".into(), tags]); }
-    run(&args.nuclei, &nuclei_args, false)?;
+    match run(&args.nuclei, &nuclei_args, false) {
+        Err(error) if error.contains("could not find any templates with tech tag") => {
+            eprintln!("[!] Sem templates de tecnologia compatíveis; usando os templates padrão do Nuclei.");
+            nuclei_args.retain(|arg| arg != "-automatic-scan");
+            run(&args.nuclei, &nuclei_args, false)?;
+        }
+        Err(error) => return Err(error),
+        Ok(()) => {}
+    }
     let newly_found = update_finding_history(&findings, &finding_history, &new_findings)?;
-    eprintln!("Fluxo concluído. Achados novos: {newly_found}. Histórico: {}", finding_history.display());
+    eprintln!("[✓] Concluído | achados novos: {newly_found} | relatório: {}", findings.display());
     Ok(())
 }
